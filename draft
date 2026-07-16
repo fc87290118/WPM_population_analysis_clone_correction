@@ -1,0 +1,890 @@
+---
+title: "WPM_population_pipeline"
+author: "gracefang"
+format: html
+editor: source
+---
+
+# Setup
+
+A Nectar instance running RStudio Server was created for this analysis. The working directory was set to the attached persistent volume.
+
+Required R packages were installed before running the pipeline.
+
+```{r set up}
+setwd("/homevol/gracefang/WPM_population")
+getwd()
+
+library(vcfR)
+library(tidyverse)
+library(igraph)
+library(ggplot2)
+library(vegan)
+```
+
+# Import LD-pruned VCF
+
+The input file is the biallelic LD-pruned SNP VCF generated after PLINK pruning.
+
+```{r import-ld-pruned-vcf}
+vcf_file <- "snps_biallelic_ldpruned.recode.vcf.gz"
+file.exists(vcf_file)
+
+vcf_pruned <- read.vcfR(
+  file = vcf_file,
+  verbose = FALSE)
+
+dim(vcf_pruned@gt)
+dim(vcf_pruned@fix)
+```
+
+Extract genotype matrix, this step is to extract the LD pruned SNPs and set up
+
+```{r extrat and check genotype matrix}
+gt <- extract.gt(
+  vcf_pruned,
+  element = "GT",
+  as.numeric = TRUE,
+  convertNA = TRUE)
+
+geno <- t(gt)
+
+dim(gt)
+dim(geno)
+
+geno[1:5, 1:5]
+
+sum(is.na(geno))
+mean(is.na(geno))
+
+saveRDS(gt, "gt_numeric.rds")
+saveRDS(geno, "geno_raw_samples_by_snps.rds")
+```
+
+# create metadata first
+
+```{r clean up metadata}
+# From final genotype matrix
+# make sure the change the accession ID to meaningful isolate names at the beginning instead at the end :)
+isolate_ids <- rownames(geno_clonecorrected_maf005)
+length(isolate_ids)
+head(isolate_ids, 20)
+
+# write the isolate names
+writeLines(
+  isolate_ids,
+  "actual_isolate_names_from_analysis.txt"
+)
+
+# export 542 analysis IDs
+write.csv(
+  data.frame(ID = isolate_ids),
+  "analysis_ids.csv",
+  row.names = FALSE
+)
+
+# classify the different accession IDs
+table(
+  ifelse(grepl("^ERR", isolate_ids), "ERR",
+  ifelse(grepl("^SRR", isolate_ids), "SRR",
+  ifelse(grepl("^[0-9]+$", isolate_ids), "Numeric",
+         "Other")))
+)
+
+# what 542 IDs actually look like
+sort(unique(
+  sub("^([A-Za-z]+).*", "\\1", isolate_ids)
+))
+
+table(
+  grepl("^[0-9]+$", isolate_ids)
+)
+```
+
+```{r import-australian-metadata}
+library(dplyr)
+# create a small Australian metadata table
+aus_meta <- read.csv(
+  "package_metadata_bpa_c0d34167_20250731T0215_pp-illumina-shortread.csv",
+  check.names = FALSE,
+  stringsAsFactors = FALSE,
+  colClasses = "character"
+)
+
+aus_meta_small <- aus_meta %>%
+  mutate(
+    Run = sub(".*Sample ID ", "", Title)
+  ) %>%
+  transmute(
+    Run,
+    isolate_name = specimen_id,
+    country = country,
+    state_or_region = state_or_region,
+    collection_date = collection_date,
+    forma_specialis = sub_species,
+    source = "Curtin/CCDM in-house"
+  )
+
+aus_meta_small
+head(aus_meta_small)
+```
+
+```{r import-public-metadata}
+# Refresh/add in the metadata file list that are publicaly available
+metadata_files <- setdiff(
+  list.files(pattern = "_metadata.csv$"),
+  "combined_metadata.csv"
+)
+
+length(metadata_files)
+metadata_files
+
+sra_meta <- metadata_files %>%
+  lapply(function(x)
+    read.csv(
+      x,
+      check.names = FALSE,
+      stringsAsFactors = FALSE,
+      colClasses = "character"
+    )
+  ) %>%
+  bind_rows()
+
+dim(sra_meta)
+names(sra_meta)
+
+# create a small Public SRA/ENA metadata
+public_meta_small <- sra_meta %>%
+  transmute(
+    Run = Run,
+    isolate_name = coalesce(isolate, `Sample Name`, strain),
+    country = geo_loc_name_country,
+    state_or_region = geo_loc_name,
+    collection_date = Collection_Date,
+    forma_specialis = forma_specialis,
+    source = "Public SRA/ENA"
+  )
+
+head(public_meta_small)
+```
+
+```{r combine-metadata}
+combined_meta <- bind_rows(
+  public_meta_small,
+  aus_meta_small
+)
+
+dim(combined_meta)
+
+sum(isolate_ids %in% combined_meta$Run)
+
+unmatched <- isolate_ids[!isolate_ids %in% combined_meta$Run]
+
+length(unmatched)
+unmatched
+```
+
+```{r export-625-isolate-metadata}
+# Create a metadata table for all original 625 isolate accession IDs.
+library(dplyr)
+
+if (!exists("combined_meta")) {
+  combined_meta <- read.csv(
+    "combined_metadata.csv",
+    check.names = FALSE,
+    stringsAsFactors = FALSE,
+    colClasses = "character"
+  )
+}
+
+if (!exists("geno")) {
+  geno <- readRDS("geno_raw_samples_by_snps.rds")
+}
+
+all_625_ids <- rownames(geno)
+
+metadata_625_isolates <- combined_meta %>%
+  filter(Run %in% all_625_ids) %>%
+  distinct(Run, .keep_all = TRUE)
+
+# Checks: this should report 625 rows and 625 matched IDs.
+dim(metadata_625_isolates)
+names(metadata_625_isolates)
+
+missing_625_metadata <- all_625_ids[
+  !all_625_ids %in% metadata_625_isolates$Run
+]
+
+length(missing_625_metadata)
+missing_625_metadata
+
+write.csv(
+  metadata_625_isolates,
+  "metadata_625_isolates.csv",
+  row.names = FALSE
+)
+```
+
+Under forma_specialis, the counts are:
+[blank/NA]  450
+tritici     150
+triticale    21
+secalis       4
+
+# Remove missing SNPs
+
+```{r remove-missing snps}
+# Remove large VCF object after genotype extraction to reduce memory use
+rm(vcf_pruned)
+gc() # This is R’s garbage collection memory report.
+# Ncells for small R objects
+# Vcells for large vector/matrix memory
+
+# Remove SNPs with any missing genotype calls
+# keep ONLY SNPs with absolutely zero missing calls
+geno_nomissing <- geno[, colSums(is.na(geno)) == 0]
+dim(geno_nomissing)
+
+# Count how many SNPs were removed
+removed_missing_snps <- ncol(geno) - ncol(geno_nomissing)
+removed_missing_snps
+
+# save matrix for clone correction
+saveRDS(geno_nomissing, "geno_nomissing.rds")
+
+```
+
+#### Calculate simple mismatch distance
+
+```{r calculate-simple-mismatch-distance}
+# Load required library
+library(vegan)
+
+# Either use VEGAN package vegdist(geno_nomissing, method = "manhattan", binary=TRUE) or below command
+# Below command is computes proportion of SNP differences and normalized by SNP count
+# If the dataset is haploid only, indicating only presence/absence and treats non-zero values as "present", it'll treat genotype 1 and genotype 2 as identical, and lose genotype info
+# Use table(as.vector(geno_nomissing), useNA = "ifany") to check genotype values
+# Below command for haploid 0/1 SNPs, this is effectively the proportion of mismatching SNPs between isolates.
+# Simple mismatch distance was calculated as the number of differing SNP genotypes between two isolates divided by the total number of SNPs compared.
+simple_mismatch <- dist(geno_nomissing, method = "manhattan") / ncol(geno_nomissing)
+
+# Convert to full matrix
+simple_mismatch_matrix <- as.matrix(simple_mismatch)
+dim(simple_mismatch_matrix)
+
+# Inspect the smallest distances to identify likely clones
+# Look for near-zero distances possible separation between clonal and non-clonal groups
+sort(simple_mismatch_matrix[upper.tri(simple_mismatch_matrix)])[1:20] 
+```
+
+The following steps identify putative clonal isolates using simple mismatch distance.\
+\
+Pairwise simple mismatch distances were calculated between all isolates. Isolate pairs with distances greater than 0 and less than 0.004 were considered putative clonal pairs. These pairs were then used to identify connected clone groups or clonal lineages, from which one representative isolate was retained for downstream analyses.
+
+```{r identify-clonal-isolates}
+# How many pairwise comparisons fall below threshold of 0.004
+sum(
+  simple_mismatch_matrix < 0.004 &
+    simple_mismatch_matrix > 0) / 2
+
+# Identify clone groups/clusters
+# Keep one representative isolate per clone group
+# Extrac clone pairs
+clone_pairs <- which(
+  simple_mismatch_matrix < 0.004 &
+    simple_mismatch_matrix > 0,
+  arr.ind = TRUE)
+
+# This line removes duplicated mirror-image pairs from the symmetric distance matrix.
+clone_pairs <- clone_pairs[
+  clone_pairs[,1] < clone_pairs[,2],]
+
+# Creates readable table
+# This creates a pairwise comparison, showed 183 clone like comparison
+clone_table <- data.frame(
+  isolate1 = rownames(simple_mismatch_matrix)[clone_pairs[,1]],
+  isolate2 = colnames(simple_mismatch_matrix)[clone_pairs[,2]],
+  distance = simple_mismatch_matrix[clone_pairs]) 
+head(clone_table)
+
+# Number of unique isolates involved in clone-like pairs
+unique_clone_isolate_number <- length(unique(c(
+  clone_table$isolate1,
+  clone_table$isolate2
+)))
+unique_clone_isolate_number
+
+# Count how often each isolate appears in clone-like pairs
+clone_pair_counts <- sort(
+  table(c(clone_table$isolate1, clone_table$isolate2)),
+  decreasing = TRUE
+)
+
+head(clone_pair_counts)
+```
+
+clone_pair_counts how many times each isolate appears in clone-like pairwise comparisons.
+
+Example:
+
+Suppose these clone-like pairs exist:
+
+A-B A-C A-D B-C
+
+Then table(c(clone_table\$isolate1, clone_table\$isolate2)) counts appearance:
+
+A 3\
+B 2\
+C 2\
+D 1
+
+### Converts clone like pairwise comparison into actual clonal groups/lineages
+
+igraph commands graph_from_data_frame create network from clone pairs. Your `clone_table` currently looks something like:
+
+isolate1 isolate2\
+A B\
+B C\
+D E
+
+This means:
+
+A is clone-like to B
+
+B is clone-like to C
+
+D is clone-like to E
+
+`igraph` converts this into a network:
+
+A — B — C\
+\
+D — E
+
+Each isolate becomes a node.\
+
+Each clone-like comparison becomes a connection (edge). Each clone-like comparison becomes a connection (edge). directed=FALSE, means connections are undirected. `components()` identifies groups of isolates connected together in the network.
+
+For example, A — B — C becomes clone group 1.
+
+`components_obj$csize` stores number of isolates in each clone group.
+
+For example: group size\
+1 3\
+2 2
+
+```{r define-clone-groups}
+# Create a network from clone-like isolate pairs
+# Requires package "igraph"
+network <- graph_from_data_frame(
+  clone_table[, 1:2],
+  directed = FALSE)
+
+# Identify connected components in the clone network
+components_obj <- components(network)
+
+# Clone group sizes
+clone_group_sizes <- data.frame(
+  group = seq_along(components_obj$csize),
+  size = components_obj$csize)
+
+clone_group_sizes
+
+# Map each isolate to a clone group
+clone_groups <- data.frame(
+  isolate = names(components_obj$membership),
+  group = components_obj$membership)
+head(clone_groups)
+
+```
+
+# check for which clone groups contain the isolate of interest 23_060Mabru.
+
+Below process perform the clone correction step.
+
+```{r clone-correction}
+# Retain one representative isolate per clone group
+keep_isolates <- clone_groups %>%
+  group_by(group) %>%
+  slice(1) %>%
+  pull(isolate)
+
+# Isolates that are part of any clone group
+clone_linked_isolates <- clone_groups$isolate
+
+# Isolates that were never linked to any clone-like pair
+unique_isolates <- setdiff(
+  rownames(geno_nomissing),
+  clone_linked_isolates)
+
+# Final isolate set:
+# one representative per clone group + all non-clonal isolates
+final_keep <- c(keep_isolates, unique_isolates)
+
+# Isolates removed during clone correction
+remove_isolates <- setdiff(
+  rownames(geno_nomissing),
+  final_keep)
+
+# Clone-corrected genotype matrix
+geno_clonecorrected <- geno_nomissing[
+  rownames(geno_nomissing) %in% final_keep,]
+
+dim(geno_clonecorrected)
+nrow(geno_clonecorrected)
+
+```
+
+```{r clone group mabru}
+# identify which clone group 395728 belongs to
+clone_groups[clone_groups$isolate == "395728", ]
+
+# check all isolates in that group
+clone_groups[clone_groups$group == 1, ]
+```
+
+```{r force to retain representative isolate Mabru}
+# Force-retain 395728 (23-060 Mabru) if present in a clone group
+keep_isolates_mabru <- clone_groups %>%
+  group_by(group) %>%
+  summarise(
+    keep = if ("395728" %in% isolate) "395728" else first(isolate),
+    .groups = "drop"
+  ) %>%
+  pull(keep)
+
+# one representative per clone group + all non-clonal isolates
+final_keep_mabru <- c(
+  keep_isolates_mabru,
+  unique_isolates)
+
+# Isolates removed during clone correction
+remove_isolates_mabru <- setdiff(
+  rownames(geno_nomissing),
+  final_keep_mabru)
+
+# Clone-corrected genotype matrix retaining Mabru
+geno_clonecorrected_mabru <- geno_nomissing[
+  rownames(geno_nomissing) %in% final_keep_mabru,]
+
+# Check
+dim(geno_clonecorrected_mabru)
+"395728" %in% rownames(geno_clonecorrected_mabru)
+"395718" %in% rownames(geno_clonecorrected_mabru)
+```
+
+Save the outputs
+
+```{r save-clone-correction-outputs}
+# Save clone-pair table.
+# This records every pair of isolates with simple mismatch distance < 0.004.
+# Useful for checking which isolate pairs were treated as putative clones.
+saveRDS(clone_table, "clone_table_simple_mismatch_lt_0.004.rds")
+
+# Save clone group membership.
+# This maps each isolate involved in clone-like pairs to an igraph-derived clone group.
+# Needed to track which isolates belong to the same clonal lineage.
+saveRDS(clone_groups, "clone_groups_simple_mismatch_lt_0.004.rds")
+
+# Save clone group sizes.
+# This summarises how many isolates are present in each clone group.
+# Useful for identifying large repeated clonal lineages.
+saveRDS(clone_group_sizes, "clone_group_sizes_simple_mismatch_lt_0.004.rds")
+
+# Save clone-corrected genotype matrix.
+# This is the key object needed for downstream analyses.
+# It contains one representative isolate per clone group plus all non-clonal isolates.
+saveRDS(geno_clonecorrected, "geno_clonecorrected.rds")
+
+# save the geno_corrected_mabru that includes the representative Mabru isolates
+saveRDS(geno_clonecorrected_mabru, "geno_clonecorrected_mabru_542isolates.rds")
+
+# save the final_keep and final_keep_mabru
+saveRDS(final_keep,
+  "final_keep_isolates.rds")
+
+saveRDS(final_keep_mabru,
+  "final_keep_isolates_mabru.rds")
+
+# Export human-readable clone-pair table.
+write.csv(
+  clone_table,
+  "clone_pairs_simple_mismatch_lt_0.004.csv",
+  row.names = FALSE)
+
+# Export human-readable clone group membership table.
+write.csv(
+  clone_groups,
+  "clone_groups_simple_mismatch_lt_0.004.csv",
+  row.names = FALSE)
+
+# Export human-readable clone group size summary.
+write.csv(
+  clone_group_sizes,
+  "clone_group_sizes_simple_mismatch_lt_0.004.csv",
+  row.names = FALSE)
+
+# Save isolates removed during clone correction.
+# These are clonal duplicates excluded from downstream analyses.
+writeLines(
+  remove_isolates,
+  "remove_clonal_isolates_simple_mismatch_lt_0.004.txt")
+
+# Save final retained isolate list.
+# This list is needed if applying the same clone-corrected isolate set to other files,
+# such as VCFs, metadata tables, distance matrices, or downstream population analyses.
+writeLines(
+  final_keep,
+  "keep_clonecorrected_isolates_simple_mismatch_lt_0.004.txt")
+
+writeLines(
+  final_keep,
+  "final_keep_isolates.txt")
+
+writeLines(
+  final_keep_mabru,
+  "final_keep_isolates_mabru.txt")
+```
+
+The next step is filter for MAF \> 0.05. This process removes the rare alleles regardless of being reference or alternative. For analyses like PCA, PCoA and population structure, very rare SNPs often add noise, reflect singletons/private mutations, inflate distances and exaggerate individual isolates. MAF filtering keeps common variation, broader population structure.
+
+```{r MAF > 0.05 filtering}
+# Remove invariant SNPs first
+snp_var <- apply(geno_clonecorrected, 2, var, na.rm = TRUE)
+geno_variable <- geno_clonecorrected[, snp_var > 0]
+
+# Calculate MAF using clone-corrected isolates
+allele_freq <- colMeans(geno_variable, na.rm = TRUE)
+maf <- pmin(allele_freq, 1 - allele_freq)
+
+# Keep MAF > 0.05
+geno_clonecorrected_maf005 <- geno_variable[, maf > 0.05]
+
+dim(geno_clonecorrected_maf005)
+
+saveRDS(
+  geno_clonecorrected_maf005,
+  "geno_clonecorrected_MAF005.rds"
+)
+```
+
+```{r Check whether filtering behave sensibly}
+graphics.off()
+
+png("maf_histogram_cutoff.png", width = 1200, height = 800)
+
+hist(
+  maf,
+  breaks = 50,
+  main = "Minor Allele Frequency Distribution",
+  xlab = "Minor allele frequency (MAF)"
+)
+
+abline(v = 0.05, col = "red", lwd = 3, lty = 2)
+
+dev.off()
+```
+
+A “left-skewed” distribution technically means the long tail extends toward smaller values (left side), which can be confusing because people sometimes describe histograms informally the opposite way. The distribution is concentrated toward low MAF values near the 0.05 cutoff. Many SNPs are relatively uncommon in the population or fewer SNPs are widespread/common across isolates
+
+Below chunk I am re-doing the MAF \> 0.05 filtering for the dataset that retained the representative Mabru isolate.
+
+```{r MAF > 0.05 filtering Mabru-retained}
+# Remove invariant SNPs first
+snp_var_mabru <- apply(geno_clonecorrected_mabru, 2, var, na.rm = TRUE)
+geno_variable_mabru <- geno_clonecorrected_mabru[, snp_var_mabru > 0]
+
+# Calculate MAF before filtering
+allele_freq_mabru_all <- colMeans(geno_variable_mabru, na.rm = TRUE)
+maf_mabru_all <- pmin(allele_freq_mabru_all, 1 - allele_freq_mabru_all)
+
+# Keep MAF > 0.05
+geno_clonecorrected_mabru_maf005 <- geno_variable_mabru[, maf_mabru_all > 0.05]
+
+# Recalculate MAF for retained SNPs only
+allele_freq_mabru_retained <- colMeans(geno_clonecorrected_mabru_maf005, na.rm = TRUE)
+maf_mabru_retained <- pmin(allele_freq_mabru_retained, 1 - allele_freq_mabru_retained)
+
+dim(geno_clonecorrected_mabru_maf005)
+summary(maf_mabru_retained)
+
+saveRDS(
+  geno_clonecorrected_mabru_maf005,
+  "geno_clonecorrected_mabru_MAF005.rds")
+```
+
+Check the distribution of the SNPs after MAF filtering in the Mabru retained dataset.
+
+```{r Check MAF filtering Mabru-retained}
+graphics.off()
+
+png("maf_histogram_retained_mabru.png", width = 1200, height = 800)
+
+hist(
+  maf_mabru_retained,
+  breaks = 50,
+  main = "MAF Distribution of Retained SNPs",
+  xlab = "Minor allele frequency (MAF)"
+)
+
+abline(v = 0.05, col = "red", lwd = 3, lty = 2)
+
+dev.off()
+```
+
+The below steps started to calculate the simple mismatch distance, similarly, I will do it for both the original geno_clonecorrected_MAF005 and also for Marbru-retained MAF filtered SNPs.
+
+```{r re-calculating the simple mismatch distance}
+
+geno_clonecorrected_maf005 <- readRDS(
+  "geno_clonecorrected_MAF005.rds"
+)
+
+simple_mismatch_final <- dist(
+  geno_clonecorrected_maf005,
+  method = "manhattan"
+) / ncol(geno_clonecorrected_maf005)
+
+# use VEGAN package
+library(vegan)
+simple_mismatch_vegan <- vegdist(
+  geno_clonecorrected_maf005,
+  method = "manhattan",
+  binary = TRUE)
+```
+
+```{r re-calculating the simple mismatch distance USING Mabru-retained SNPs}
+geno_clonecorrected_mabru_maf005 <- readRDS(
+  "geno_clonecorrected_mabru_MAF005.rds")
+
+simple_mismatch_final_mabru <- dist(
+  geno_clonecorrected_mabru_maf005,
+  method = "manhattan"
+) / ncol(geno_clonecorrected_mabru_maf005)
+
+# vegan version
+library(vegan)
+
+simple_mismatch_vegan_mabru <- vegdist(
+  geno_clonecorrected_mabru_maf005,
+  method = "manhattan",
+  binary = TRUE)
+
+# some QC to check the output from dist(...) annd vegdist(....) from Vegan package
+all.equal(
+  as.matrix(simple_mismatch_final_mabru),
+  as.matrix(simple_mismatch_vegan_mabru))
+
+range(simple_mismatch_final_mabru)
+range(simple_mismatch_vegan_mabru)
+
+summary(simple_mismatch_final_mabru)
+summary(simple_mismatch_vegan_mabru)
+
+saveRDS(
+  simple_mismatch_final_mabru,
+  "simple_mismatch_final_mabru_MAF005.rds")
+
+saveRDS(
+  simple_mismatch_vegan_mabru,
+  "simple_mismatch_vegan_mabru_MAF005.rds")
+```
+
+The ABOVE "simple_mismatch_final_mabru_MAF005.rds" and "simple_mismatch_vegan_mabru_MAF005.rds" are calculating different things. Be aware!! summary(simple_mismatch_final_mabru) Median = 0.2489 Max = 0.3424 Interpretation:
+
+0.2489 = \~24.9% of SNPs differ 0.3424 = \~34.2% of SNPs differ
+
+which is exactly what we'd expect from: dist(...) / ncol(...)
+
+AND
+
+summary(simple_mismatch_vegan_mabru)
+
+Median = 4239 Max = 5830 is reporting: raw number of mismatches.
+
+Method Scale dist()/ncol() proportion of mismatches (0–1) vegdist() count of mismatches (0–N SNPs)
+
+```{r quick-pca}
+pca_res <- prcomp(
+  geno_clonecorrected_maf005,
+  center = TRUE,
+  scale. = FALSE
+)
+# Variance explained
+var_exp <- 100 * (pca_res$sdev^2 / sum(pca_res$sdev^2))
+
+round(var_exp[1:10], 2)
+
+# PCA dataframe
+pca_df <- data.frame(
+  isolate = rownames(geno_clonecorrected_maf005),
+  PC1 = pca_res$x[,1],
+  PC2 = pca_res$x[,2]
+)
+
+saveRDS(
+  pca_df,
+  "pca_df.rds")
+
+saveRDS(
+  var_exp,
+  "pca_variance.rds")
+
+# Plot PCA
+png("PCA_PC1_PC2.png", width = 1200, height = 800)
+
+plot(
+  pca_df$PC1,
+  pca_df$PC2,
+  pch = 16,
+  xlab = paste0("PC1 (", round(var_exp[1], 2), "%)"),
+  ylab = paste0("PC2 (", round(var_exp[2], 2), "%)"),
+  main = "PCA of clone-corrected isolates"
+)
+
+dev.off()
+```
+
+The PCA plot shows: several elongated clusters and a few strongly separated outlier groups PC1 explains: 6.66% which is fairly low. That suggests genetic variation is distributed across many axes not dominated by one major split. This is common in pathogen populations with admixture, multiple lineages and gradual differentiation.
+
+```{r quick-PCoA, not using Vegan}
+# Convert distance object to matrix if needed
+simple_mismatch_matrix_final <- as.matrix(simple_mismatch_final)
+
+# Principal coordinate analysis
+pcoa_res <- cmdscale(
+  simple_mismatch_final,
+  eig = TRUE,
+  k = 2
+)
+# Percentage variance explained
+pcoa_var <- 100 * pcoa_res$eig / sum(pcoa_res$eig)
+
+round(pcoa_var[1:10], 2)
+
+# PCoA dataframe
+pcoa_df <- data.frame(
+  isolate = rownames(geno_clonecorrected_maf005),
+  PCo1 = pcoa_res$points[,1],
+  PCo2 = pcoa_res$points[,2]
+)
+
+# Plot PCoA
+png("PCoA_simple_mismatch.png", width = 1200, height = 800)
+
+plot(
+  pcoa_df$PCo1,
+  pcoa_df$PCo2,
+  pch = 16,
+  xlab = paste0("PCo1 (", round(pcoa_var[1], 2), "%)"),
+  ylab = paste0("PCo2 (", round(pcoa_var[2], 2), "%)"),
+  main = "PCoA using simple mismatch distance"
+)
+
+dev.off()
+```
+
+```{r quick-PCoA, using Vegan}
+# PCoA using vegan simple mismatch distance
+
+# Check object
+simple_mismatch_vegan
+
+# Run PCoA
+pcoa_vegan <- cmdscale(
+  simple_mismatch_vegan,
+  eig = TRUE,
+  k = 2
+)
+
+# Variance explained
+pcoa_vegan_var <- 100 * pcoa_vegan$eig / sum(pcoa_vegan$eig)
+
+round(pcoa_vegan_var[1:10], 2)
+
+# Create plotting dataframe
+pcoa_vegan_df <- data.frame(
+  isolate = rownames(geno_clonecorrected_maf005),
+  PCo1 = pcoa_vegan$points[, 1],
+  PCo2 = pcoa_vegan$points[, 2]
+)
+
+# Save objects
+saveRDS(pcoa_vegan, "pcoa_simple_mismatch_vegan.rds")
+saveRDS(pcoa_vegan_df, "pcoa_simple_mismatch_vegan_df.rds")
+
+# Plot
+png("PCoA_simple_mismatch_vegan.png", width = 1200, height = 800)
+
+plot(
+  pcoa_vegan_df$PCo1,
+  pcoa_vegan_df$PCo2,
+  pch = 16,
+  xlab = paste0("PCo1 (", round(pcoa_vegan_var[1], 2), "%)"),
+  ylab = paste0("PCo2 (", round(pcoa_vegan_var[2], 2), "%)"),
+  main = "PCoA using vegan simple mismatch distance"
+)
+
+
+dev.off()
+```
+
+The PCoA from simple mismatch distance looks much more structured curved/gradient-like compressed into a triangular/arc shape.
+
+PCo1 explains 12.94% which is almost double the PCA PC1 variance. That means the distance-based approach is capturing a stronger major structure. PCA operates directly on genotype covariance. PCoA operates on pairwise distances. Biologically, this often means:
+
+populations are connected gradually isolates accumulate incremental genetic differences there is no single hard split. Possible causes in your mildew dataset: geographic spread, migration/gene flowstepwise, lineage divergence, recombination/admixture, evolutionary gradients.
+
+```{r quick-PCoA, Bray-curtis using vegan}
+# Bray-Curtis distance
+library(vegan)
+
+bray_curtis <- vegdist(
+  geno_clonecorrected_maf005,
+  method = "bray"
+)
+
+# Run PCoA
+pcoa_bray <- cmdscale(
+  bray_curtis,
+  eig = TRUE,
+  k = 2
+)
+
+# Variance explained
+pcoa_bray_var <- 100 * pcoa_bray$eig / sum(pcoa_bray$eig)
+
+round(pcoa_bray_var[1:10], 2)
+
+# Plotting dataframe
+pcoa_bray_df <- data.frame(
+  isolate = rownames(geno_clonecorrected_maf005),
+  PCo1 = pcoa_bray$points[, 1],
+  PCo2 = pcoa_bray$points[, 2]
+)
+
+# Save outputs
+saveRDS(bray_curtis, "bray_curtis_distance.rds")
+saveRDS(pcoa_bray, "pcoa_bray_curtis.rds")
+saveRDS(pcoa_bray_df, "pcoa_bray_curtis_df.rds")
+saveRDS(pcoa_bray_var, "pcoa_bray_curtis_variance.rds")
+
+
+# Plot
+graphics.off()
+
+png("PCoA_bray_curtis.png", width = 1200, height = 800)
+
+plot(
+  pcoa_bray_df$PCo1,
+  pcoa_bray_df$PCo2,
+  pch = 16,
+  xlab = paste0("PCo1 (", round(pcoa_bray_var[1], 2), "%)"),
+  ylab = paste0("PCo2 (", round(pcoa_bray_var[2], 2), "%)"),
+  main = "PCoA using Bray-Curtis distance"
+)
+
+dev.off()
+```
+
+Compared with simple mismatch: The major population now forms a much narrower curved trajectory many isolates are concentrated near: PCo1 ≈ 0 to 0.1 This suggests Bray–Curtis is emphasizing: compositional similarity and shared allele presence more strongly than pure mismatch proportion.
