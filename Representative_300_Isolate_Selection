@@ -1,0 +1,185 @@
+---
+title: "Representative 300 Isolate Selection"
+author: "gracefang"
+format: html
+editor: source
+---
+
+Keep all Australian isolates no matter what
+You only have 16 Australian isolates in the 625 metadata, so keep all of them.
+
+Use the Mabru-retained clone-corrected list for the rest
+For non-Australian isolates, sample from final_keep_isolates_mabru.txt so you avoid selecting clone duplicates but still keep Mabru 395728.
+
+Guarantee every country is represented
+First select at least 1 isolate per country.
+
+Fill the remaining slots by stratified random sampling per country
+I would use a square-root-weighted country allocation. This is better than fully proportional sampling because China/Turkey/Israel/Switzerland will not dominate too much, but larger countries still get more representatives.
+
+# Select representative ~300 isolates
+
+```{r setup}
+library(dplyr)
+
+set.seed(123)
+target_n <- 300
+exclude_china_japan <- FALSE
+```
+
+```{r import-metadata-and-clone-status}
+metadata_625 <- read.csv(
+  "metadata_625_isolates.csv",
+  check.names = FALSE,
+  stringsAsFactors = FALSE,
+  colClasses = "character"
+)
+
+clone_keep_mabru <- readLines("final_keep_isolates_mabru.txt")
+
+metadata_625 <- metadata_625 %>%
+  mutate(
+    clone_corrected_mabru = Run %in% clone_keep_mabru,
+    is_australia = country == "Australia",
+    is_mabru = Run == "395728"
+  )
+
+dim(metadata_625)
+table(metadata_625$country)
+```
+
+```{r define-sampling-pool}
+must_keep <- metadata_625 %>%
+  filter(is_australia | is_mabru)
+
+sampling_pool <- metadata_625 %>%
+  filter(!Run %in% must_keep$Run) %>%
+  filter(clone_corrected_mabru)
+
+if (exclude_china_japan) {
+  sampling_pool <- sampling_pool %>%
+    filter(!country %in% c("China", "Japan"))
+}
+
+dim(must_keep)
+dim(sampling_pool)
+```
+
+```{r guarantee-country-coverage}
+country_one_each <- sampling_pool %>%
+  group_by(country) %>%
+  slice_sample(n = 1) %>%
+  ungroup()
+
+selected_initial <- bind_rows(
+  must_keep,
+  country_one_each
+) %>%
+  distinct(Run, .keep_all = TRUE)
+
+nrow(selected_initial)
+```
+
+```{r fill-to-300}
+remaining_n <- target_n - nrow(selected_initial)
+
+remaining_pool <- sampling_pool %>%
+  filter(!Run %in% selected_initial$Run)
+
+country_weights <- remaining_pool %>%
+  count(country, name = "available_n") %>%
+  mutate(
+    weight = sqrt(available_n),
+    target_extra = floor(remaining_n * weight / sum(weight))
+  )
+
+# Add leftover slots to countries with the largest remaining availability
+leftover <- remaining_n - sum(country_weights$target_extra)
+
+if (leftover > 0) {
+  country_weights <- country_weights %>%
+    arrange(desc(available_n - target_extra)) %>%
+    mutate(target_extra = target_extra + ifelse(row_number() <= leftover, 1, 0))
+}
+
+extra_selected <- country_weights %>%
+  split(country_weights[["country"]]) %>%
+  lapply(function(country_row) {
+    country_name <- country_row[["country"]][1]
+    target_extra <- country_row[["target_extra"]][1]
+
+    country_pool <- remaining_pool %>%
+      filter(country == country_name)
+
+    sample_n <- min(target_extra, nrow(country_pool))
+
+    if (sample_n == 0) {
+      return(country_pool[0, ])
+    }
+
+    country_pool %>%
+      slice_sample(n = sample_n)
+  }) %>%
+  bind_rows() %>%
+  select(names(metadata_625))
+
+representative_300_metadata <- bind_rows(
+  selected_initial,
+  extra_selected
+) %>%
+  distinct(Run, .keep_all = TRUE)
+
+# If some country quotas exceeded available isolates, top up to target_n (optional)
+# from the remaining eligible clone-corrected pool.
+if (nrow(representative_300_metadata) < target_n) {
+  top_up_n <- target_n - nrow(representative_300_metadata)
+
+  top_up_pool <- sampling_pool %>%
+    filter(!Run %in% representative_300_metadata[["Run"]])
+
+  top_up_selected <- top_up_pool %>%
+    slice_sample(n = min(top_up_n, nrow(top_up_pool)))
+
+  representative_300_metadata <- bind_rows(
+    representative_300_metadata,
+    top_up_selected
+  ) %>%
+    distinct(Run, .keep_all = TRUE)
+}
+
+dim(representative_300_metadata)
+```
+
+```{r checks}
+# Should be close to 300
+nrow(representative_300_metadata)
+
+# All Australian isolates kept
+sum(metadata_625$country == "Australia")
+sum(representative_300_metadata$country == "Australia")
+
+# Mabru retained
+"395728" %in% representative_300_metadata$Run
+
+# Country representation
+sort(table(representative_300_metadata$country), decreasing = TRUE)
+
+# Clone-corrected status summary
+table(representative_300_metadata$clone_corrected_mabru)
+
+# Countries lost, if any
+setdiff(unique(metadata_625$country), unique(representative_300_metadata$country))
+```
+
+```{r save-outputs}
+write.csv(
+  representative_300_metadata,
+  "representative_300_isolates_metadata.csv",
+  row.names = FALSE
+)
+
+writeLines(
+  representative_300_metadata$Run,
+  "representative_300_isolate_ids.txt"
+)
+```
